@@ -1,0 +1,372 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Sales Data Cleaner — Categories & Payment Pivot (Updated)</title>
+  <link href="https://unpkg.com/tailwindcss@^2/dist/tailwind.min.css" rel="stylesheet">
+  <script src="https://cdn.sheetjs.com/xlsx-latest/package/dist/xlsx.full.min.js"></script>
+  <style>
+    body { background: #f7fafc; }
+    .card { background: white; border-radius: 12px; box-shadow: 0 6px 20px rgba(2,6,23,0.08); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, "Roboto Mono", "Segoe UI Mono"; }
+  </style>
+</head>
+<body class="min-h-screen flex items-center justify-center p-6">
+  <div class="w-full max-w-4xl">
+    <div class="card p-6">
+      <h1 class="text-2xl font-semibold mb-3">Sales Data Cleaner — Categories Report & Payment Pivot (Updated)</h1>
+      <p class="text-sm text-gray-600 mb-6">Improved mapping detection and fuzzy matching. Upload the <span class="font-medium">Mapping</span> workbook and the <span class="font-medium">Sales</span> workbook. Click <span class="font-semibold">PROCESS DATA</span>.</p>
+
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
+        <label class="block">
+          <span class="text-sm font-medium">Mapping workbook</span>
+          <input id="fileMapping" type="file" accept=".xlsx,.xls,.csv" class="mt-2" />
+          <p class="text-xs text-gray-500 mt-1">Should contain columns like: Description (product name), Inventory Posting Group (parent category) or similar.</p>
+        </label>
+
+        <label class="block">
+          <span class="text-sm font-medium">Sales workbook</span>
+          <input id="fileSales" type="file" accept=".xlsx,.xls,.csv" class="mt-2" />
+          <p class="text-xs text-gray-500 mt-1">Should contain: Product (name), invoice_no, qty, amount, user, payment_mode.</p>
+        </label>
+      </div>
+
+      <div class="flex items-center space-x-3 mb-4">
+        <button id="btnProcess" class="px-4 py-2 bg-indigo-600 text-white rounded hover:bg-indigo-700">PROCESS DATA</button>
+        <button id="btnDownload" class="px-4 py-2 bg-green-600 text-white rounded hover:bg-green-700 hidden">Download Excel</button>
+        <button id="btnReset" class="px-3 py-2 bg-gray-200 text-gray-800 rounded">Reset</button>
+      </div>
+
+      <div id="status" class="text-sm text-gray-700"></div>
+
+      <div id="summary" class="mt-4 grid grid-cols-1 md:grid-cols-3 gap-4"></div>
+
+      <div class="mt-6 text-xs text-gray-500">
+        <strong>Notes:</strong> This tool runs fully in your browser (client-side). Files do not leave your machine. Missing mappings fall back to <em>Cosmetics</em>. Mapping algorithm: exact -> token overlap -> substring.
+      </div>
+    </div>
+  </div>
+
+<script>
+// Robust header matcher: returns the best key from row object given candidate keywords
+function findKeyByKeywords(row, keywords){
+  const keys = Object.keys(row);
+  const low = keys.map(k=>k.toLowerCase());
+  for(const word of keywords){
+    const idx = low.findIndex(k=>k.includes(word));
+    if(idx >= 0) return keys[idx];
+  }
+  return null;
+}
+
+function normalizeText(s){
+  if(s == null) return '';
+  // remove smart quotes then remove punctuation except & and spaces
+  const withoutSmart = String(s).replace(/[‘’“”]/g, '');
+  const cleaned = withoutSmart.replace(/[^\w\s&]/g, ' ');
+  return cleaned.replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+// try to match sales product to mapping keys
+function findMappingForProduct(product, mappingKeys){
+  const prodNorm = normalizeText(product);
+  if(!prodNorm) return null;
+  // exact match
+  if(mappingKeys.has(prodNorm)) return mappingKeys.get(prodNorm);
+  // token overlap: split on spaces, match by intersection count
+  const pTokens = new Set(prodNorm.split(' ').filter(Boolean));
+  let best = null; let bestScore = 0;
+  for(const [key, parent] of mappingKeys.entries()){
+    const kTokens = new Set(key.split(' ').filter(Boolean));
+    let common = 0;
+    for(const t of pTokens) if(kTokens.has(t)) common++;
+    if(common > bestScore){ bestScore = common; best = parent; }
+  }
+  if(bestScore >= 1) return best; // at least one shared token
+  // substring match: mapping key contained in product or vice versa
+  for(const [key,parent] of mappingKeys.entries()){
+    if(prodNorm.includes(key) || key.includes(prodNorm)) return parent;
+  }
+  return null;
+}
+
+function readWorkbookFile(file){
+  return new Promise((resolve,reject)=>{
+    const reader = new FileReader();
+    reader.onload = (e)=>{
+      const data = new Uint8Array(e.target.result);
+      try{
+        const wb = XLSX.read(data,{type:'array'});
+        resolve(wb);
+      }catch(err){ reject(err); }
+    };
+    reader.onerror = reject;
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+function sheetToJsonSafe(wb){
+  const first = wb.SheetNames[0];
+  const ws = wb.Sheets[first];
+  const json = XLSX.utils.sheet_to_json(ws, {defval: null});
+  return json;
+}
+
+function safeNumber(v){
+  if(v === null || v === undefined || v === '') return 0;
+  if(typeof v === 'number') return v;
+  const n = parseFloat(String(v).replace(/[^0-9.\-]/g, ''));
+  return isNaN(n) ? 0 : n;
+}
+
+function downloadWorkbook(workbook, filename){
+  const wbout = XLSX.write(workbook, {bookType:'xlsx', type:'array'});
+  const blob = new Blob([wbout], {type:'application/octet-stream'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename; a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),10000);
+}
+
+// Main processing
+document.getElementById('btnProcess').addEventListener('click', async ()=>{
+  const fm = document.getElementById('fileMapping').files[0];
+  const fs = document.getElementById('fileSales').files[0];
+  const status = document.getElementById('status');
+  const summary = document.getElementById('summary');
+  summary.innerHTML = '';
+  if(!fm || !fs){ status.innerText = 'Please upload both Mapping and Sales workbooks.'; return; }
+  status.innerText = 'Reading workbooks...';
+  try{
+    const [wbMap, wbSales] = await Promise.all([readWorkbookFile(fm), readWorkbookFile(fs)]);
+    const mapData = sheetToJsonSafe(wbMap);
+    const salesData = sheetToJsonSafe(wbSales);
+
+    if(mapData.length === 0){ status.innerText = 'Mapping workbook appears empty.'; return; }
+    if(salesData.length === 0){ status.innerText = 'Sales workbook appears empty.'; return; }
+
+    // detect mapping product and parent keys robustly
+    const mapFirst = mapData[0];
+    const mapProdKey = findKeyByKeywords(mapFirst, ['description','product','item','name','no','.']);
+    const mapParentKey = findKeyByKeywords(mapFirst, ['inventory posting group','inventory','posting','group','parent','category']);
+    // fallback options
+    const mapKeys = Object.keys(mapFirst);
+    const chosenProdKey = mapProdKey || mapKeys.find(k=>/desc|product|item/i.test(k)) || mapKeys[1] || mapKeys[0];
+    const chosenParentKey = mapParentKey || mapKeys.find(k=>/inventory|posting|group|parent|category/i.test(k)) || mapKeys[mapKeys.length-1] || mapKeys[1] || mapKeys[0];
+
+    // build mapping: normalized description -> parent category (use most frequent parent if duplicates)
+    const temp = new Map(); // description -> map of parent->count
+    for(const r of mapData){
+      const prod = r[chosenProdKey];
+      const parent = r[chosenParentKey];
+      if(prod == null) continue;
+      const key = normalizeText(prod);
+      if(!key) continue;
+      const pVal = parent == null ? 'Cosmetics' : String(parent).trim();
+      if(!temp.has(key)) temp.set(key, new Map());
+      const mm = temp.get(key);
+      mm.set(pVal, (mm.get(pVal)||0) + 1);
+    }
+    const mappingKeys = new Map();
+    for(const [k,m] of temp.entries()){
+      // choose most frequent parent
+      let best = null; let bestCnt = 0;
+      for(const [p,c] of m.entries()){ if(c>bestCnt){ bestCnt=c; best=p; } }
+      mappingKeys.set(k, best);
+    }
+
+    // detect sales columns
+    const salesFirst = salesData[0];
+    const salesProdKey = findKeyByKeywords(salesFirst, ['product','description','item','desc']);
+    const invoiceKey = findKeyByKeywords(salesFirst, ['invoice','invoice_no','invoice number','invoice no','invoice_no','invoice_no']);
+    const qtyKey = findKeyByKeywords(salesFirst, ['qty','quantity']);
+    const amountKey = findKeyByKeywords(salesFirst, ['amount','sales','price','total']);
+    const userKey = findKeyByKeywords(salesFirst, ['user','username','sold by','cashier']);
+    const paymentKey = findKeyByKeywords(salesFirst, ['payment','payment_mode','payment mode','mode']);
+
+    const chosenSalesProd = salesProdKey || Object.keys(salesFirst).find(k=>/product|desc|item/i.test(k)) || Object.keys(salesFirst)[0];
+    const chosenInvoice = invoiceKey || Object.keys(salesFirst).find(k=>/invoice|receipt|inv/i.test(k)) || Object.keys(salesFirst)[0];
+    const chosenQty = qtyKey || Object.keys(salesFirst).find(k=>/qty|quantity/i.test(k)) || Object.keys(salesFirst).find(k=>/qty/i.test(k)) || Object.keys(salesFirst)[0];
+    const chosenAmount = amountKey || Object.keys(salesFirst).find(k=>/amount|total|price/i.test(k)) || Object.keys(salesFirst)[0];
+    const chosenUser = userKey || Object.keys(salesFirst).find(k=>/user|cashier|sold by/i.test(k)) || Object.keys(salesFirst)[0];
+    const chosenPayment = paymentKey || Object.keys(salesFirst).find(k=>/payment|mode/i.test(k)) || Object.keys(salesFirst)[0];
+
+    // aggregate
+    const agg = new Map(); // productKey -> {product, parent_category, qty, amount, invoiceSet}
+    let originalTotal = 0;
+    for(const row of salesData){
+      const prodRaw = row[chosenSalesProd];
+      const prod = prodRaw == null ? 'UNKNOWN PRODUCT' : String(prodRaw).trim();
+      const prodKeyNorm = normalizeText(prod);
+      const inv = (row[chosenInvoice] == null) ? '' : String(row[chosenInvoice]);
+      const qty = safeNumber(row[chosenQty]);
+      const amount = safeNumber(row[chosenAmount]);
+      originalTotal += amount;
+
+      // find mapping
+      let parent = findMappingForProduct(prod, mappingKeys);
+      if(parent == null) parent = 'Cosmetics';
+
+      if(!agg.has(prodKeyNorm)){
+        agg.set(prodKeyNorm, {product: prod, parent_category: parent, qty: 0, amount: 0, invoiceSet: new Set()});
+      }
+      const entry = agg.get(prodKeyNorm);
+      entry.parent_category = parent;
+      entry.qty += qty;
+      entry.amount += amount;
+      if(inv !== '') entry.invoiceSet.add(inv);
+    }
+
+    // prepare categories report rows
+    const categoriesRows = [];
+    let aggTotal = 0; let aggQty = 0; let totalCustomers = 0;
+    for(const [k,v] of agg.entries()){
+      const customers = v.invoiceSet.size;
+      categoriesRows.push({
+        'Product': v.product,
+        'Invoice Count (unique customers)': customers,
+        'Qty': Number(Number(v.qty).toFixed(3)),
+        'Amount': Number(Number(v.amount).toFixed(2)),
+        'Parent category': v.parent_category
+      });
+      aggTotal += v.amount; aggQty += v.qty; totalCustomers += customers;
+    }
+
+    // Payment mode pivot
+    const paymentMap = new Map();
+    const paymentModesSet = new Set();
+    for(const row of salesData){
+      const usr = row[chosenUser] == null ? 'UNKNOWN USER' : String(row[chosenUser]);
+      const pm = row[chosenPayment] == null ? 'Unknown' : String(row[chosenPayment]);
+      const amt = safeNumber(row[chosenAmount]);
+      paymentModesSet.add(pm);
+      if(!paymentMap.has(usr)) paymentMap.set(usr, new Map());
+      const userMap = paymentMap.get(usr);
+      userMap.set(pm, (userMap.get(pm) || 0) + amt);
+    }
+
+    const paymentModes = Array.from(paymentModesSet);
+    const paymentRows = [];
+    for(const [usr, userMap] of paymentMap.entries()){
+      const row = { 'User': usr };
+      let rowTotal = 0;
+      for(const pm of paymentModes){
+        const v = userMap.get(pm) || 0;
+        row[pm] = Number(Number(v).toFixed(2));
+        rowTotal += v;
+      }
+      row['Total'] = Number(Number(rowTotal).toFixed(2));
+      paymentRows.push(row);
+    }
+
+    // NEW: Create parent category summary
+    const categorySummary = new Map();
+    for(const [k,v] of agg.entries()){
+      const category = v.parent_category;
+      if(!categorySummary.has(category)){
+        categorySummary.set(category, {
+          category: category,
+          productCount: 0,
+          totalQty: 0,
+          totalAmount: 0,
+          uniqueCustomers: 0
+        });
+      }
+      const catEntry = categorySummary.get(category);
+      catEntry.productCount += 1;
+      catEntry.totalQty += v.qty;
+      catEntry.totalAmount += v.amount;
+      catEntry.uniqueCustomers += v.invoiceSet.size;
+    }
+
+    // Convert category summary to array and sort by total amount (descending)
+    const categoryRows = Array.from(categorySummary.values()).map(cat => ({
+      'Parent Category': cat.category,
+      'Product Count': cat.productCount,
+      'Total Quantity': Number(Number(cat.totalQty).toFixed(3)),
+      'Total Amount': Number(Number(cat.totalAmount).toFixed(2)),
+      'Unique Customers': cat.uniqueCustomers
+    })).sort((a, b) => b['Total Amount'] - a['Total Amount']);
+
+    // Add total row to category summary
+    const categoryTotal = {
+      'Parent Category': 'TOTAL',
+      'Product Count': categoryRows.reduce((sum, row) => sum + row['Product Count'], 0),
+      'Total Quantity': Number(Number(categoryRows.reduce((sum, row) => sum + row['Total Quantity'], 0)).toFixed(3)),
+      'Total Amount': Number(Number(categoryRows.reduce((sum, row) => sum + row['Total Amount'], 0)).toFixed(2)),
+      'Unique Customers': categoryRows.reduce((sum, row) => sum + row['Unique Customers'], 0)
+    };
+
+    const originalTotalRounded = Number(Number(originalTotal).toFixed(2));
+    const aggTotalRounded = Number(Number(aggTotal).toFixed(2));
+
+    // Prepare workbook with all three sheets
+    const ws1 = XLSX.utils.json_to_sheet(categoriesRows);
+    const ws2 = XLSX.utils.json_to_sheet(paymentRows);
+    const ws3 = XLSX.utils.json_to_sheet(categoryRows);
+    
+    // Add total rows
+    const categoriesTotalRow = { 
+      'Product': 'TOTAL', 
+      'Invoice Count (unique customers)': totalCustomers, 
+      'Qty': Number(Number(aggQty).toFixed(3)), 
+      'Amount': aggTotalRounded, 
+      'Parent category': '' 
+    };
+    XLSX.utils.sheet_add_json(ws1, [categoriesTotalRow], {origin: -1, skipHeader: false});
+    XLSX.utils.sheet_add_json(ws3, [categoryTotal], {origin: -1, skipHeader: false});
+
+    const wbOut = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wbOut, ws1, 'categories report');
+    XLSX.utils.book_append_sheet(wbOut, ws2, 'payment mode');
+    XLSX.utils.book_append_sheet(wbOut, ws3, 'summary');
+
+    window.__cleanedWorkbook = {wb: wbOut, filename: 'cleaned_sales_updated.xlsx', originalTotal: originalTotalRounded, aggTotal: aggTotalRounded};
+
+    status.innerHTML = `Processing complete. Original Sales total: <span class="mono">${originalTotalRounded}</span>. Aggregated total: <span class="mono">${aggTotalRounded}</span>.`;
+    if(originalTotalRounded !== aggTotalRounded) status.innerHTML += ' <strong class="text-red-600">(Mismatch detected — please verify source data.)</strong>';
+
+    document.getElementById('btnDownload').classList.remove('hidden');
+    summary.innerHTML = `
+      <div class="p-4 bg-white rounded shadow">
+        <div class="text-xs text-gray-500">Products aggregated</div>
+        <div class="text-lg font-semibold">${categoriesRows.length}</div>
+      </div>
+      <div class="p-4 bg-white rounded shadow">
+        <div class="text-xs text-gray-500">Parent categories</div>
+        <div class="text-lg font-semibold">${categoryRows.length}</div>
+      </div>
+      <div class="p-4 bg-white rounded shadow">
+        <div class="text-xs text-gray-500">Unique users</div>
+        <div class="text-lg font-semibold">${paymentRows.length}</div>
+      </div>
+    `;
+
+  }catch(err){
+    console.error(err);
+    status.innerText = 'Error: ' + (err && err.message ? err.message : String(err));
+  }
+});
+
+// Download button
+document.getElementById('btnDownload').addEventListener('click', ()=>{
+  const s = window.__cleanedWorkbook;
+  if(!s || !s.wb){ alert('No workbook available. Process data first.'); return; }
+  downloadWorkbook(s.wb, s.filename);
+});
+
+// Reset
+document.getElementById('btnReset').addEventListener('click', ()=>{
+  document.getElementById('fileMapping').value = '';
+  document.getElementById('fileSales').value = '';
+  document.getElementById('status').innerText = '';
+  document.getElementById('summary').innerHTML = '';
+  document.getElementById('btnDownload').classList.add('hidden');
+  window.__cleanedWorkbook = null;
+});
+
+</script>
+</body>
+</html>
